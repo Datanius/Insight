@@ -1,0 +1,349 @@
+schema_version: "0.1"
+
+project:
+  name: Insight Example Project
+  root: "."
+  description: "A complete example Insight config showing every supported field."
+  sources:
+    - source: README.md
+      line: 1
+    - source: package.json
+      path: name
+
+scan:
+  generated_at: "2026-04-26T00:00:00+02:00"
+  generated_by: "prompts/repo-insight-scan.md"
+  source_modes:
+    - static
+    - runtime
+    - human
+
+services:
+  - id: web
+    name: Web App
+    type: frontend
+    root: apps/web
+    framework: Vue 3 + Vite
+    start_command: npm run dev -- --host 0.0.0.0
+    description: "Browser frontend that renders the product UI and calls the API over HTTP."
+    ports:
+      - port: 3000
+        target_port: 5173
+        protocol: http
+        visibility: local
+        sources:
+          - source: docker-compose.yml
+            path: services.web.ports
+      - port: 443
+        protocol: https
+        visibility: public
+        sources:
+          - source: infra/ingress.yml
+            path: spec.rules[0].http.paths
+    sources:
+      - source: apps/web/package.json
+        path: scripts.dev
+      - source: apps/web/package.json
+        path: dependencies.vue
+
+  - id: api
+    name: API Service
+    type: backend
+    root: apps/api
+    framework: Fastify
+    start_command: npm run start:dev
+    description: "HTTP API that owns application routes, auth checks, and persistence access."
+    ports:
+      - port: 8080
+        protocol: http
+        visibility: local
+        sources:
+          - source: docker-compose.yml
+            path: services.api.ports
+    sources:
+      - source: apps/api/package.json
+        path: scripts.start:dev
+      - source: apps/api/src/server.ts
+        line: 14
+
+  - id: worker
+    name: Job Worker
+    type: worker
+    root: apps/worker
+    framework: BullMQ
+    start_command: npm run worker
+    description: "Background worker that consumes queued jobs."
+    ports: []
+    sources:
+      - source: apps/worker/package.json
+        path: scripts.worker
+
+  - id: postgres
+    name: Postgres
+    type: database
+    root: docker/postgres
+    framework: PostgreSQL
+    start_command: docker compose up postgres
+    description: "Primary relational datastore."
+    ports:
+      - port: 5432
+        protocol: tcp
+        visibility: local
+        sources:
+          - source: docker-compose.yml
+            path: services.postgres.ports
+    sources:
+      - source: docker-compose.yml
+        path: services.postgres.image
+
+  - id: redis
+    name: Redis
+    type: cache
+    root: docker/redis
+    framework: Redis
+    start_command: docker compose up redis
+    description: "Cache and queue backing service."
+    ports:
+      - port: 6379
+        protocol: tcp
+        visibility: local
+        sources:
+          - source: docker-compose.yml
+            path: services.redis.ports
+    sources:
+      - source: docker-compose.yml
+        path: services.redis.image
+
+  - id: stripe
+    name: Stripe API
+    type: external
+    root: external
+    framework: HTTPS API
+    start_command: null
+    description: "External payment API consumed by the backend."
+    ports:
+      - port: 443
+        protocol: https
+        visibility: public
+        sources:
+          - source: apps/api/src/billing/stripe.ts
+            line: 3
+    sources:
+      - source: apps/api/src/billing/stripe.ts
+        line: 3
+
+endpoints:
+  - id: get-users
+    service: api
+    method: GET
+    path: /api/users
+    visibility: public
+    auth: required
+    summary: "Returns users visible to the authenticated account."
+    handler:
+      file: apps/api/src/routes/users.ts
+      symbol: getUsers
+    consumed_by:
+      - service: web
+        file: apps/web/src/api/users.ts
+    sources:
+      - source: apps/api/src/routes/users.ts
+        line: 12
+      - source: apps/web/src/api/users.ts
+        line: 4
+
+  - id: post-login
+    service: api
+    method: POST
+    path: /api/login
+    visibility: public
+    auth: public
+    summary: "Creates an application session."
+    handler:
+      file: apps/api/src/routes/auth.ts
+      symbol: login
+    consumers:
+      - web
+    sources:
+      - source: apps/api/src/routes/auth.ts
+        line: 20
+
+  - id: worker-send-email
+    service: worker
+    method: QUEUE
+    path: send-email
+    visibility: internal
+    auth: internal
+    summary: "Internal queue entry point for email jobs."
+    handler:
+      file: apps/worker/src/jobs/send-email.ts
+      symbol: sendEmail
+    consumed_by:
+      - service: api
+        file: apps/api/src/mail.ts
+    sources:
+      - source: apps/worker/src/jobs/send-email.ts
+        line: 8
+
+communications:
+  - id: web-to-api
+    from: web
+    to: api
+    label: REST API
+    protocol: http
+    mechanism: fetch
+    paths:
+      - /api
+      - /api/users
+    base_url_env: VITE_API_URL
+    endpoints:
+      - get-users
+      - post-login
+    sources:
+      - source: apps/web/src/lib/api.ts
+        line: 7
+
+  - id: api-to-postgres
+    from: api
+    to: postgres
+    label: SQL
+    protocol: tcp
+    mechanism: Prisma
+    connection_env:
+      - DATABASE_URL
+    endpoints: []
+    sources:
+      - source: apps/api/prisma/schema.prisma
+        line: 3
+
+  - id: api-to-redis
+    from: api
+    to: redis
+    label: jobs/cache
+    protocol: tcp
+    mechanism: ioredis
+    connection_env:
+      - REDIS_URL
+    endpoints:
+      - worker-send-email
+    sources:
+      - source: apps/api/src/queue.ts
+        line: 5
+
+  - id: worker-to-redis
+    from: worker
+    to: redis
+    label: consume jobs
+    protocol: tcp
+    mechanism: BullMQ
+    connection_env:
+      - REDIS_URL
+    endpoints:
+      - worker-send-email
+    sources:
+      - source: apps/worker/src/index.ts
+        line: 9
+
+  - id: api-to-stripe
+    from: api
+    to: stripe
+    label: payments
+    protocol: https
+    mechanism: Stripe SDK
+    base_url_env: STRIPE_API_BASE_URL
+    endpoints: []
+    sources:
+      - source: apps/api/src/billing/stripe.ts
+        line: 3
+
+external_dependencies:
+  - id: stripe
+    name: Stripe
+    type: payment_api
+    used_by:
+      - api
+    env:
+      - STRIPE_SECRET_KEY
+      - STRIPE_WEBHOOK_SECRET
+      - STRIPE_API_BASE_URL
+    sources:
+      - source: apps/api/src/billing/stripe.ts
+        line: 3
+
+  - id: sentry
+    name: Sentry
+    type: observability
+    used_by:
+      - web
+      - api
+    env:
+      - SENTRY_DSN
+    sources:
+      - source: apps/api/src/observability.ts
+        line: 6
+
+environment:
+  - name: VITE_API_URL
+    used_by:
+      - web
+    required: true
+    purpose: "Base URL used by the frontend API client."
+    sources:
+      - source: apps/web/src/lib/api.ts
+        line: 7
+
+  - name: DATABASE_URL
+    used_by:
+      - api
+    required: true
+    purpose: "Primary Postgres connection string."
+    sources:
+      - source: apps/api/prisma/schema.prisma
+        line: 3
+      - source: .env.example
+        line: 1
+
+  - name: REDIS_URL
+    used_by:
+      - api
+      - worker
+    required: true
+    purpose: "Redis connection string for cache and background jobs."
+    sources:
+      - source: apps/api/src/queue.ts
+        line: 5
+      - source: apps/worker/src/index.ts
+        line: 9
+
+  - name: STRIPE_SECRET_KEY
+    used_by:
+      - api
+    required: true
+    purpose: "Secret key used by the backend Stripe SDK."
+    sources:
+      - source: apps/api/src/billing/stripe.ts
+        line: 3
+
+  - name: SENTRY_DSN
+    used_by:
+      - web
+      - api
+    required: false
+    purpose: "Optional error reporting DSN."
+    sources:
+      - source: apps/api/src/observability.ts
+        line: 6
+
+unknowns:
+  - question: "Is the worker deployed as a separate process in production?"
+    reason: "A worker entry point exists, but production process configuration was not found."
+    severity: medium
+
+  - question: "Which endpoints are internet-facing behind the production gateway?"
+    reason: "Local route declarations are known, but production ingress rules are incomplete."
+    severity: low
+
+notes:
+  - "This file is a complete example config, not a scan of this repository."
+  - "Source entries should point to real files and lines when generated for an actual project."
+  - "Secret values must never be stored here; only environment variable names belong in the config."
